@@ -40,7 +40,7 @@ from app.detectors.lockfile import LockfileDetector
 from app.detectors.pinning import PinningDetector, collect_images, dockerfile_images, split_image
 from app.detectors.provenance import ProvenanceDetector, normalize_image_name
 from app.detectors.registry_client import RegistryClient
-from app.detectors.slopsquat import SlopsquatDetector
+from app.detectors.slopsquat import SlopsquatDetector, slop_signals
 from app.detectors.squat_confusion import SquatConfusionDetector, match_typosquat, normalize_name
 from app.source_tree import SourceTree
 from app.vuln import service as vuln_service
@@ -204,6 +204,28 @@ def test_pypi_and_maven_metadata_parsing():
     assert p.exists and p.versions == 1 and p.has_repo and p.age_days(NOW) == 14
     m = client.lookup("maven", "core", "com.example")
     assert m.exists and m.created.year == 2019 and m.versions == 2
+
+
+def test_maven_search_index_miss_is_confirmed_against_the_repository():
+    """search.maven.org lags Central: a real artifact with 0 search hits must not be called missing."""
+    seen = []
+
+    def handler(req):
+        seen.append(req.url.host)
+        if req.url.host == "search.maven.org":
+            return httpx.Response(200, json={"response": {"numFound": 0, "docs": []}})
+        if req.url.path == "/maven2/org/springframework/boot/spring-boot-starter-data-jpa-test/maven-metadata.xml":
+            return httpx.Response(200, text="<metadata><versioning><versions><version>4.0.0</version>"
+                                            "<version>4.2.0</version></versions></versioning></metadata>")
+        return httpx.Response(404)
+
+    client = registry(handler)
+    real = client.lookup("maven", "spring-boot-starter-data-jpa-test", "org.springframework.boot")
+    assert real.exists is True and real.versions == 2 and real.created is None and real.error is None
+    assert slop_signals(real, NOW) == ([], False)
+    ghost = client.lookup("maven", "spring-boot-starter-made-up", "org.springframework.boot")
+    assert ghost.exists is False and slop_signals(ghost, NOW)[1] is True
+    assert seen.count("repo1.maven.org") == 2 and client.lookups == 2
 
 
 # ------------------------------------------------------------- confusion

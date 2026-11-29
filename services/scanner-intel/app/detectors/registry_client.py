@@ -11,6 +11,7 @@ unavailable). Tests inject an ``httpx.MockTransport`` with recorded responses.
 
 import datetime as dt
 import os
+import re
 import threading
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
@@ -133,7 +134,9 @@ class RegistryClient:
         resp = (res.json().get("response") or {})
         docs = resp.get("docs") or []
         if not resp.get("numFound"):
-            return PackageMeta(exists=False)
+            # The search index lags Maven Central and misses some newer artifacts (e.g. the Spring Boot 4
+            # *-test starters), so "0 hits" alone is not proof of absence: confirm against the repository.
+            return self._maven_repo(group, artifact)
         stamps = [_ts(d.get("timestamp")) for d in docs]
         stamps = [s for s in stamps if s]
         if int(resp["numFound"]) > len(docs):
@@ -141,3 +144,13 @@ class RegistryClient:
         # Maven Central requires a verified namespace and SCM metadata, so has_repo is not penalised.
         return PackageMeta(exists=True, created=min(stamps) if stamps else None, versions=int(resp["numFound"]),
                            has_repo=True)
+
+    def _maven_repo(self, group: str, artifact: str) -> PackageMeta:
+        """Authoritative existence check: the artifact's maven-metadata.xml on Maven Central itself.
+        It has no first-publication date, so ``created`` stays unknown (no "brand new" signal)."""
+        path = "/".join(quote(p, safe="") for p in group.split(".")) + "/" + quote(artifact, safe="")
+        res = self._get(f"https://repo1.maven.org/maven2/{path}/maven-metadata.xml")
+        if res is None:
+            return PackageMeta(exists=False)
+        versions = len(re.findall(r"<version>[^<]+</version>", res.text))
+        return PackageMeta(exists=True, versions=versions, has_repo=True)
